@@ -1,0 +1,3 @@
+# uni-sync can only act once a hub exists, so the service is wanted by the hub's
+# device unit, which the package's udev rule creates, rather than by a boot target.
+uni-sync: systemd-service-file-refers-to-unusual-wantedby-target dev-uni_sync_hub.device [usr/lib/systemd/system/uni-sync.service]

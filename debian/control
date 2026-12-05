@@ -13,6 +13,7 @@ Homepage: https://github.com/RichAyotte/uni-sync
 Package: uni-sync
 Architecture: linux-any
 Depends:
+ udev,
  ${misc:Depends},
  ${shlibs:Depends},
 Description: fan channel mode tool for Lian Li UNI FAN hubs
