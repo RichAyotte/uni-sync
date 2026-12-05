@@ -117,6 +117,8 @@ The following options can be configured:
 VID:3314/PID:41218/SN:6243168001: channel 1 0 RPM, channel 2 0 RPM, channel 3 975 RPM, channel 4 0 RPM
 ```
 
+`uni-sync --help` prints the usage. An argument uni-sync does not recognise, such as a mistyped option, is refused with exit status 2 before any hub or file is touched.
+
 ## Removal
 
 This will backup the uni-sync.json file before removing.

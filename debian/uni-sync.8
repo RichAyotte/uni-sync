@@ -5,6 +5,8 @@ uni-sync \- set the channel modes of Lian Li UNI FAN hubs
 .B uni-sync
 .br
 .B uni-sync \-\-status
+.br
+.B uni-sync \-\-help
 .SH DESCRIPTION
 .B uni-sync
 finds every connected Lian Li UNI FAN hub, then sets each of its four fan
@@ -20,19 +22,28 @@ at speed 50, and that setting is written to the hub.
 After every successful run the file is rewritten with an entry for each hub
 found.
 .PP
-With
-.BR \-\-status ,
-.B uni-sync
-changes no hub setting and reads no configuration.
-It prints one line per hub, giving each channel's fan speed in RPM as the hub
-reports it.
-It also needs root.
-.PP
 The Debian package runs
 .B uni-sync
 from
 .B uni-sync.service
 whenever a hub appears, at boot and when it is plugged in.
+.SH OPTIONS
+.TP
+.B \-\-status
+Change no hub setting and read no configuration.
+Print one line per hub, giving each channel's fan speed in RPM as the hub
+reports it.
+It also needs root.
+.TP
+.BR \-h ", " \-\-help
+Print usage and exit.
+.PP
+.B uni-sync
+takes at most one argument.
+Besides the options above, it accepts only
+.IR /etc/uni-sync/uni-sync.json ,
+which runs as with no argument, since upstream's install script passes it.
+Any other argument is refused before any hub or file is touched.
 .SH CONFIGURATION
 The file holds a
 .B configs
@@ -66,11 +77,14 @@ Values above 100 are treated as 100.
 .SH EXIT STATUS
 0 when every hub found was set, or with
 .BR \-\-status ,
-read.
+read, and with
+.BR \-\-help .
 1 when HID access cannot start, when no hub is found, when a hub reports no
 serial number or cannot be opened, or when a write to or a read from a hub
 fails.
 The configuration file is not rewritten after a failed run.
+2 when an argument is not recognised; usage is printed to standard error and
+nothing is changed.
 .SH FILES
 .TP
 .I /etc/uni-sync/uni-sync.json
