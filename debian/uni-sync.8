@@ -3,6 +3,8 @@
 uni-sync \- set the channel modes of Lian Li UNI FAN hubs
 .SH SYNOPSIS
 .B uni-sync
+.br
+.B uni-sync \-\-status
 .SH DESCRIPTION
 .B uni-sync
 finds every connected Lian Li UNI FAN hub, then sets each of its four fan
@@ -17,6 +19,14 @@ A hub with no entry in the file gets one, with every channel set to
 at speed 50, and that setting is written to the hub.
 After every successful run the file is rewritten with an entry for each hub
 found.
+.PP
+With
+.BR \-\-status ,
+.B uni-sync
+changes no hub setting and reads no configuration.
+It prints one line per hub, giving each channel's fan speed in RPM as the hub
+reports it.
+It also needs root.
 .PP
 The Debian package runs
 .B uni-sync
@@ -54,9 +64,12 @@ from 0 to 100, used only in
 mode.
 Values above 100 are treated as 100.
 .SH EXIT STATUS
-0 when every hub found was set.
+0 when every hub found was set, or with
+.BR \-\-status ,
+read.
 1 when HID access cannot start, when no hub is found, when a hub reports no
-serial number or cannot be opened, or when a write to a hub fails.
+serial number or cannot be opened, or when a write to or a read from a hub
+fails.
 The configuration file is not rewritten after a failed run.
 .SH FILES
 .TP

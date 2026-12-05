@@ -7,6 +7,15 @@ fn main() -> Result<(), std::io::Error> {
     let mut configs = devices::Configs { configs: vec![] };
 
     let args: Vec<String> = env::args().collect();
+
+    if args.get(1).is_some_and(|arg| arg == "--status") {
+        if let Err(e) = devices::status() {
+            eprintln!("uni-sync: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let mut config_path: PathBuf = env::current_exe()?;
 
     if args.len() == 2 {

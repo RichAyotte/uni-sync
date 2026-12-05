@@ -1,4 +1,4 @@
-use hidapi::{self, HidDevice, HidError, HidResult};
+use hidapi::{self, DeviceInfo, HidDevice, HidError, HidResult};
 use serde_derive::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::{fmt, thread, time};
@@ -80,6 +80,18 @@ impl HubModel {
         };
         u8::try_from(byte).expect("each range's top is 100, and percent is at most 100")
     }
+
+    /// Where channel 1's RPM starts in the input report, counting the report ID as byte 0.
+    fn rpm_offset(self) -> usize {
+        match self {
+            HubModel::Sl | HubModel::Al | HubModel::SlInfinity => 1,
+            HubModel::SlV2 | HubModel::AlV2 => 2,
+        }
+    }
+}
+
+fn device_id(vendor_id: u16, product_id: u16, serial_number: &str) -> String {
+    format!("VID:{vendor_id}/PID:{product_id}/SN:{serial_number}")
 }
 
 fn config_for_device(
@@ -88,7 +100,7 @@ fn config_for_device(
     product_id: u16,
     serial_number: &str,
 ) -> Config {
-    let device_id = format!("VID:{vendor_id}/PID:{product_id}/SN:{serial_number}");
+    let device_id = device_id(vendor_id, product_id, serial_number);
     // Configs written by upstream 0.3.0 and 0.3.1 end the id in "/PATH:<path>". That path
     // can change between boots, so it is ignored, and such an entry still matches its device.
     let matches = |config: &&Config| match config.device_id.split_once("/PATH:") {
@@ -119,6 +131,7 @@ pub enum SyncError {
     NoSerial(CString),
     Open(CString, HidError),
     Write(String, HidError),
+    Read(String, ReadError),
     NoHub,
 }
 
@@ -136,12 +149,18 @@ impl fmt::Display for SyncError {
             SyncError::Write(device_id, e) => {
                 write!(f, "writing to hub {device_id} failed: {e}")
             }
+            SyncError::Read(device_id, e) => {
+                write!(f, "reading fan speeds from hub {device_id} failed: {e}")
+            }
             SyncError::NoHub => write!(f, "no Lian Li UNI FAN hub found"),
         }
     }
 }
 
-pub fn run(mut existing_configs: Configs) -> Result<Configs, SyncError> {
+/// Opens each connected hub in turn and hands it to `visit`, stopping at the first error.
+fn for_each_hub(
+    mut visit: impl FnMut(&HidDevice, HubModel, &DeviceInfo, &str) -> Result<(), SyncError>,
+) -> Result<(), SyncError> {
     let api = hidapi::HidApi::new().map_err(SyncError::Init)?;
     let mut hubs_found = 0;
 
@@ -158,31 +177,56 @@ pub fn run(mut existing_configs: Configs) -> Result<Configs, SyncError> {
             let hid: HidDevice = api
                 .open_path(hiddevice.path())
                 .map_err(|e| SyncError::Open(hiddevice.path().to_owned(), e))?;
-            let Config {
-                device_id,
-                sync_rgb,
-                channels,
-            } = config_for_device(
-                &mut existing_configs,
-                hiddevice.vendor_id(),
-                hiddevice.product_id(),
-                serial_number,
-            );
-
-            println!("Found: {:?} at {:?}", device_id, hiddevice.path());
-
-            apply(&hid, model, sync_rgb, &channels).map_err(|e| SyncError::Write(device_id, e))?;
+            visit(&hid, model, hiddevice, serial_number)?;
         }
     }
 
     if hubs_found == 0 {
         return Err(SyncError::NoHub);
     }
+    Ok(())
+}
+
+pub fn run(mut existing_configs: Configs) -> Result<Configs, SyncError> {
+    for_each_hub(|hid, model, hiddevice, serial_number| {
+        let Config {
+            device_id,
+            sync_rgb,
+            channels,
+        } = config_for_device(
+            &mut existing_configs,
+            hiddevice.vendor_id(),
+            hiddevice.product_id(),
+            serial_number,
+        );
+
+        println!("Found: {:?} at {:?}", device_id, hiddevice.path());
+
+        apply(hid, model, sync_rgb, &channels).map_err(|e| SyncError::Write(device_id, e))
+    })?;
     Ok(existing_configs)
+}
+
+/// Prints each connected hub's fan RPM, one line per hub.
+pub fn status() -> Result<(), SyncError> {
+    for_each_hub(|hid, model, hiddevice, serial_number| {
+        let device_id = device_id(hiddevice.vendor_id(), hiddevice.product_id(), serial_number);
+        let rpms = read_rpms(hid, model).map_err(|e| SyncError::Read(device_id.clone(), e))?;
+        let channels: Vec<String> = (1..)
+            .zip(rpms)
+            .map(|(channel, rpm)| format!("channel {channel} {rpm} RPM"))
+            .collect();
+        println!("{device_id}: {}", channels.join(", "));
+        Ok(())
+    })
 }
 
 trait Hub {
     fn write(&self, data: &[u8]) -> HidResult<usize>;
+
+    fn send_feature_report(&self, data: &[u8]) -> HidResult<()>;
+
+    fn get_input_report(&self, report: &mut [u8]) -> HidResult<usize>;
 
     fn pause(&self, millis: u64) {
         thread::sleep(time::Duration::from_millis(millis));
@@ -193,6 +237,61 @@ impl Hub for HidDevice {
     fn write(&self, data: &[u8]) -> HidResult<usize> {
         HidDevice::write(self, data)
     }
+
+    fn send_feature_report(&self, data: &[u8]) -> HidResult<()> {
+        HidDevice::send_feature_report(self, data)
+    }
+
+    fn get_input_report(&self, report: &mut [u8]) -> HidResult<usize> {
+        HidDevice::get_input_report(self, report)
+    }
+}
+
+#[derive(Debug)]
+pub enum ReadError {
+    Hid(HidError),
+    ShortReport { read: usize, needed: usize },
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::Hid(e) => write!(f, "{e}"),
+            ReadError::ShortReport { read, needed } => write!(
+                f,
+                "the hub's RPM report is {read} bytes long, and four channels need {needed}"
+            ),
+        }
+    }
+}
+
+// The 20 ms between the request and the read, and the 65-byte buffer, are what
+// github.com/sgtaziz/lian-li-linux uses for these hubs: CMD_DELAY in
+// crates/lianli-devices/src/ene6k77/mod.rs and read_input in
+// crates/lianli-devices/src/ene6k77/controller.rs.
+const RPM_REPLY_DELAY_MILLIS: u64 = 20;
+const INPUT_REPORT_LEN: usize = 65;
+
+fn read_rpms(hub: &impl Hub, model: HubModel) -> Result<[u16; 4], ReadError> {
+    hub.send_feature_report(&[224, 0x50, 0])
+        .map_err(ReadError::Hid)?;
+    hub.pause(RPM_REPLY_DELAY_MILLIS);
+
+    let mut report = [0; INPUT_REPORT_LEN];
+    report[0] = 224;
+    let read = hub.get_input_report(&mut report).map_err(ReadError::Hid)?;
+
+    let start = model.rpm_offset();
+    let needed = start + 8;
+    if read < needed {
+        return Err(ReadError::ShortReport { read, needed });
+    }
+    let (pairs, _) = report[start..needed].as_chunks::<2>();
+    let mut rpms = [0; 4];
+    for (rpm, pair) in rpms.iter_mut().zip(pairs) {
+        *rpm = u16::from_be_bytes(*pair);
+    }
+    Ok(rpms)
 }
 
 fn apply(hub: &impl Hub, model: HubModel, sync_rgb: bool, channels: &[Channel]) -> HidResult<()> {
@@ -242,6 +341,8 @@ mod tests {
     struct FakeHub {
         writes: RefCell<Vec<Vec<u8>>>,
         failing_write: Option<usize>,
+        feature_reports: RefCell<Vec<Vec<u8>>>,
+        input_report: Vec<u8>,
     }
 
     impl FakeHub {
@@ -249,6 +350,15 @@ mod tests {
             FakeHub {
                 writes: RefCell::new(Vec::new()),
                 failing_write,
+                feature_reports: RefCell::new(Vec::new()),
+                input_report: Vec::new(),
+            }
+        }
+
+        fn with_input_report(input_report: &[u8]) -> FakeHub {
+            FakeHub {
+                input_report: input_report.to_vec(),
+                ..FakeHub::new(None)
             }
         }
     }
@@ -265,7 +375,62 @@ mod tests {
             Ok(data.len())
         }
 
+        fn send_feature_report(&self, data: &[u8]) -> HidResult<()> {
+            self.feature_reports.borrow_mut().push(data.to_vec());
+            Ok(())
+        }
+
+        fn get_input_report(&self, report: &mut [u8]) -> HidResult<usize> {
+            if report[0] != 224 {
+                return Err(HidError::HidApiError {
+                    message: format!("fake hub has no input report {}", report[0]),
+                });
+            }
+            report[..self.input_report.len()].copy_from_slice(&self.input_report);
+            Ok(self.input_report.len())
+        }
+
         fn pause(&self, _: u64) {}
+    }
+
+    const RPMS: [u16; 4] = [1234, 1500, 0, 2000];
+    const RPM_BYTES: [u8; 8] = [0x04, 0xd2, 0x05, 0xdc, 0x00, 0x00, 0x07, 0xd0];
+
+    #[test]
+    fn read_rpms_requests_then_decodes_the_report() {
+        for model in [HubModel::Sl, HubModel::Al, HubModel::SlInfinity] {
+            let hub = FakeHub::with_input_report(&[&[224][..], &RPM_BYTES].concat());
+
+            assert_eq!(read_rpms(&hub, model).unwrap(), RPMS, "{model:?}");
+            assert_eq!(*hub.feature_reports.borrow(), [vec![224, 0x50, 0]]);
+        }
+    }
+
+    #[test]
+    fn read_rpms_skips_the_byte_before_v2_rpms() {
+        for model in [HubModel::SlV2, HubModel::AlV2] {
+            let hub = FakeHub::with_input_report(&[&[224, 0xff][..], &RPM_BYTES].concat());
+
+            assert_eq!(read_rpms(&hub, model).unwrap(), RPMS, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn read_rpms_refuses_a_report_too_short_for_four_channels() {
+        for (model, report_len) in [(HubModel::SlInfinity, 8), (HubModel::SlV2, 9)] {
+            let hub = FakeHub::with_input_report(&[224; 10][..report_len]);
+
+            let result = read_rpms(&hub, model);
+
+            assert!(
+                matches!(
+                    result,
+                    Err(ReadError::ShortReport { read, needed })
+                        if read == report_len && needed == report_len + 1
+                ),
+                "{model:?}: {result:?}"
+            );
+        }
     }
 
     fn channels(modes: [&str; 4]) -> Vec<Channel> {

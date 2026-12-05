@@ -5,6 +5,7 @@ This tool allows you to configure the synchronization settings for Uni Fan contr
 - Enable/Disable Motherboard PWM Sync
 - Enable/Disable LED ARGB Header Sync
 - Manually Set Fan Speeds
+- Read Each Channel's Fan RPM
 
 [![Support](https://img.shields.io/badge/Support-Buy_Me_A_Coffee-yellow?style=for-the-badge&logo=buy%20me%20a%20coffee&color=FFDD00)](https://www.buymeacoffee.com/CameronHalter)
 
@@ -107,6 +108,14 @@ The following options can be configured:
 | `"sync_rgb": false`  | Enable/Disables ARGB header sync                     | bool   | **true** or **false** |
 | `"method": "Manual"` | **PWM** to enable PWM sync. **Manual** to set speed. | string | **PWM** or **Manual** |
 | `"speed": 50`        | Fan speed as percentage (1-100)                      | int    | 1-100                 |
+
+## Reading Fan Speeds
+
+`uni-sync --status` prints each hub's fan speed per channel, as the hub reports it. It changes no hub setting and does not read or write the configuration file.
+
+```
+VID:3314/PID:41218/SN:6243168001: channel 1 0 RPM, channel 2 0 RPM, channel 3 975 RPM, channel 4 0 RPM
+```
 
 ## Removal
 
