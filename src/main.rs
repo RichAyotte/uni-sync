@@ -11,7 +11,7 @@ fn main() -> Result<(), std::io::Error> {
 
     if args.len() == 2 {
         config_path.clear();
-        config_path.push(&args[1])
+        config_path.push(&args[1]);
     } else {
         config_path.pop();
         config_path.push("uni-sync.json");
@@ -37,17 +37,17 @@ fn main() -> Result<(), std::io::Error> {
         }
     }
 
-    if !config_path.exists() {
+    if config_path.exists() {
+        println!("Loading configuration {}", config_path.display());
+    } else {
         println!(
-            "Config path {:?} does not exist. Generating default configuration.",
-            config_path
+            "Config path {} does not exist. Generating default configuration.",
+            config_path.display()
         );
         std::fs::write(
             &config_path,
             serde_json::to_string_pretty(&configs).unwrap(),
         )?;
-    } else {
-        println!("Loading configuration {:?}", config_path)
     }
 
     let config_content = std::fs::read_to_string(&config_path)?;
@@ -56,7 +56,7 @@ fn main() -> Result<(), std::io::Error> {
     let new_configs = match devices::run(configs) {
         Ok(new_configs) => new_configs,
         Err(e) => {
-            eprintln!("uni-sync: {}", e);
+            eprintln!("uni-sync: {e}");
             std::process::exit(1);
         }
     };

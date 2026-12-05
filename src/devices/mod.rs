@@ -21,8 +21,66 @@ pub struct Channel {
     pub speed: usize,
 }
 
-const VENDOR_IDS: [u16; 1] = [0x0cf2];
-const PRODUCT_IDS: [u16; 7] = [0x7750, 0xa100, 0xa101, 0xa102, 0xa103, 0xa104, 0xa105];
+const VENDOR_ID: u16 = 0x0cf2;
+
+// The product IDs, command bytes and speed ranges come from reverse engineering the hubs'
+// HID protocol. liquidctl documents it in docs/developer/protocol/lianli_uni.md of its
+// repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HubModel {
+    Sl,
+    Al,
+    SlInfinity,
+    SlV2,
+    AlV2,
+}
+
+impl HubModel {
+    fn from_product_id(product_id: u16) -> Option<HubModel> {
+        match product_id {
+            0x7750 | 0xa100 => Some(HubModel::Sl),
+            0xa101 => Some(HubModel::Al),
+            0xa102 => Some(HubModel::SlInfinity),
+            0xa103 | 0xa105 => Some(HubModel::SlV2),
+            0xa104 => Some(HubModel::AlV2),
+            _ => None,
+        }
+    }
+
+    fn rgb_sync_command(self) -> u8 {
+        match self {
+            HubModel::Sl => 48,
+            HubModel::Al => 65,
+            HubModel::SlInfinity | HubModel::SlV2 | HubModel::AlV2 => 97,
+        }
+    }
+
+    fn pwm_sync_command(self) -> u8 {
+        match self {
+            HubModel::Sl => 49,
+            HubModel::Al => 66,
+            HubModel::SlInfinity | HubModel::SlV2 | HubModel::AlV2 => 98,
+        }
+    }
+
+    /// Maps 0–100 % linearly onto the model's fan RPM range, and gives that RPM as a
+    /// percentage of the range's top. Percentages above 100 are treated as 100.
+    ///
+    /// liquidctl's protocol document gives the SL-Infinity the 250–2000 RPM range and the v2
+    /// models 200–2100, the reverse of what is sent here.
+    fn speed_byte(self, percent: u8) -> u8 {
+        let percent = u16::from(percent.min(100));
+        let byte = match self {
+            // 800–1900 RPM
+            HubModel::Sl | HubModel::Al => (800 + 11 * percent) / 19,
+            // 200–2100 RPM
+            HubModel::SlInfinity => (200 + 19 * percent) / 21,
+            // 250–2000 RPM, in steps of 17.5 RPM, scaled by 2 to stay in integers
+            HubModel::SlV2 | HubModel::AlV2 => (500 + 35 * percent) / 40,
+        };
+        u8::try_from(byte).expect("each range's top is 100, and percent is at most 100")
+    }
+}
 
 fn config_for_device(
     configs: &mut Configs,
@@ -30,7 +88,7 @@ fn config_for_device(
     product_id: u16,
     serial_number: &str,
 ) -> Config {
-    let device_id = format!("VID:{}/PID:{}/SN:{}", vendor_id, product_id, serial_number);
+    let device_id = format!("VID:{vendor_id}/PID:{product_id}/SN:{serial_number}");
     // Configs written by upstream 0.3.0 and 0.3.1 end the id in "/PATH:<path>". That path
     // can change between boots, so it is ignored, and such an entry still matches its device.
     let matches = |config: &&Config| match config.device_id.split_once("/PATH:") {
@@ -67,17 +125,16 @@ pub enum SyncError {
 impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SyncError::Init(e) => write!(f, "cannot start HID access: {}", e),
+            SyncError::Init(e) => write!(f, "cannot start HID access: {e}"),
             SyncError::NoSerial(path) => {
-                write!(f, "hub at {:?} reports no serial number", path)
+                write!(f, "hub at {path:?} reports no serial number")
             }
             SyncError::Open(path, e) => write!(
                 f,
-                "cannot open hub at {:?}: {}. Writing to the hub needs root",
-                path, e
+                "cannot open hub at {path:?}: {e}. Writing to the hub needs root"
             ),
             SyncError::Write(device_id, e) => {
-                write!(f, "writing to hub {} failed: {}", device_id, e)
+                write!(f, "writing to hub {device_id} failed: {e}")
             }
             SyncError::NoHub => write!(f, "no Lian Li UNI FAN hub found"),
         }
@@ -89,9 +146,10 @@ pub fn run(mut existing_configs: Configs) -> Result<Configs, SyncError> {
     let mut hubs_found = 0;
 
     for hiddevice in api.device_list() {
-        if VENDOR_IDS.contains(&hiddevice.vendor_id())
-            && PRODUCT_IDS.contains(&hiddevice.product_id())
-        {
+        if hiddevice.vendor_id() != VENDOR_ID {
+            continue;
+        }
+        if let Some(model) = HubModel::from_product_id(hiddevice.product_id()) {
             hubs_found += 1;
             let serial_number: &str = hiddevice
                 .serial_number()
@@ -113,8 +171,7 @@ pub fn run(mut existing_configs: Configs) -> Result<Configs, SyncError> {
 
             println!("Found: {:?} at {:?}", device_id, hiddevice.path());
 
-            apply(&hid, hiddevice.product_id(), sync_rgb, &channels)
-                .map_err(|e| SyncError::Write(device_id, e))?;
+            apply(&hid, model, sync_rgb, &channels).map_err(|e| SyncError::Write(device_id, e))?;
         }
     }
 
@@ -138,22 +195,21 @@ impl Hub for HidDevice {
     }
 }
 
-fn apply(hub: &impl Hub, product_id: u16, sync_rgb: bool, channels: &[Channel]) -> HidResult<()> {
-    // Send Command to Sync to RGB Header
-    let sync_byte: u8 = if sync_rgb { 1 } else { 0 };
-    match product_id {
-        0xa100 | 0x7750 => hub.write(&[224, 16, 48, sync_byte, 0, 0, 0]), // SL
-        0xa101 => hub.write(&[224, 16, 65, sync_byte, 0, 0, 0]),          // AL
-        0xa102 => hub.write(&[224, 16, 97, sync_byte, 0, 0, 0]),          // SLI
-        0xa103 | 0xa105 => hub.write(&[224, 16, 97, sync_byte, 0, 0, 0]), // SLv2
-        0xa104 => hub.write(&[224, 16, 97, sync_byte, 0, 0, 0]),          // ALv2
-        _ => hub.write(&[224, 16, 48, sync_byte, 0, 0, 0]),               // SL
-    }?;
+fn apply(hub: &impl Hub, model: HubModel, sync_rgb: bool, channels: &[Channel]) -> HidResult<()> {
+    hub.write(&[
+        224,
+        16,
+        model.rgb_sync_command(),
+        u8::from(sync_rgb),
+        0,
+        0,
+        0,
+    ])?;
 
     // Avoid Race Condition
     hub.pause(200);
 
-    for (x, channel) in channels.iter().enumerate() {
+    for (x, channel) in (0u8..).zip(channels) {
         // Disable Sync to fan header
         let mut channel_byte = 0x10 << x;
 
@@ -161,41 +217,14 @@ fn apply(hub: &impl Hub, product_id: u16, sync_rgb: bool, channels: &[Channel]) 
             channel_byte |= 0x1 << x;
         }
 
-        match product_id {
-            0xa100 | 0x7750 => hub.write(&[224, 16, 49, channel_byte]), // SL
-            0xa101 => hub.write(&[224, 16, 66, channel_byte]),          // AL
-            0xa102 => hub.write(&[224, 16, 98, channel_byte]),          // SLI
-            0xa103 | 0xa105 => hub.write(&[224, 16, 98, channel_byte]), // SLv2
-            0xa104 => hub.write(&[224, 16, 98, channel_byte]),          // ALv2
-            _ => hub.write(&[224, 16, 49, channel_byte]),               // SL
-        }?;
+        hub.write(&[224, 16, model.pwm_sync_command(), channel_byte])?;
 
         // Avoid Race Condition
         hub.pause(200);
 
-        // Set Channel Speed
         if channel.mode == "Manual" {
-            let mut speed = channel.speed as f64;
-            if speed > 100.0 {
-                speed = 100.0
-            }
-
-            let speed_800_1900: u8 = ((800.0 + (11.0 * speed)) as usize / 19).try_into().unwrap();
-            let speed_250_2000: u8 = ((250.0 + (17.5 * speed)) as usize / 20).try_into().unwrap();
-            let speed_200_2100: u8 = ((200.0 + (19.0 * speed)) as usize / 21).try_into().unwrap();
-
-            match product_id {
-                0xa100 | 0x7750 => {
-                    hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_800_1900])
-                } // SL
-                0xa101 => hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_800_1900]), // AL
-                0xa102 => hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_200_2100]), // SLI
-                0xa103 | 0xa105 => {
-                    hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_250_2000])
-                } // SLv2
-                0xa104 => hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_250_2000]), // ALv2
-                _ => hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_800_1900]),      // SL
-            }?;
+            let percent = u8::try_from(channel.speed).unwrap_or(u8::MAX);
+            hub.write(&[224, x + 32, 0, model.speed_byte(percent)])?;
 
             // Avoid Race Condition
             hub.pause(100);
@@ -255,7 +284,7 @@ mod tests {
 
         apply(
             &hub,
-            0xa102,
+            HubModel::SlInfinity,
             false,
             &channels(["PWM", "PWM", "PWM", "Manual"]),
         )
@@ -274,11 +303,72 @@ mod tests {
         );
     }
 
+    const ALL_PRODUCT_IDS: [u16; 7] = [0x7750, 0xa100, 0xa101, 0xa102, 0xa103, 0xa104, 0xa105];
+
+    fn writes_for(product_id: u16, channels: &[Channel]) -> Vec<Vec<u8>> {
+        let hub = FakeHub::new(None);
+        apply(
+            &hub,
+            HubModel::from_product_id(product_id).unwrap(),
+            true,
+            channels,
+        )
+        .unwrap();
+        hub.writes.into_inner()
+    }
+
+    #[test]
+    fn apply_sends_each_models_sync_and_channel_commands() {
+        for product_id in ALL_PRODUCT_IDS {
+            let (sync_command, channel_command) = match product_id {
+                0x7750 | 0xa100 => (48, 49),
+                0xa101 => (65, 66),
+                _ => (97, 98),
+            };
+
+            let writes = writes_for(product_id, &channels(["PWM"; 4]));
+
+            assert_eq!(writes[0], [224, 16, sync_command, 1, 0, 0, 0]);
+            assert_eq!(writes[1], [224, 16, channel_command, 0x11]);
+            assert_eq!(writes[4], [224, 16, channel_command, 0x88]);
+        }
+    }
+
+    #[test]
+    fn manual_speed_maps_percent_onto_each_models_range() {
+        let speeds = [0, 1, 50, 99, 100, 101, usize::MAX];
+        let models: [(&[u16], [u8; 7]); 3] = [
+            (&[0x7750, 0xa100, 0xa101], [42, 42, 71, 99, 100, 100, 100]),
+            (&[0xa102], [9, 10, 54, 99, 100, 100, 100]),
+            (&[0xa103, 0xa104, 0xa105], [12, 13, 56, 99, 100, 100, 100]),
+        ];
+
+        for (product_ids, expected_bytes) in models {
+            for &product_id in product_ids {
+                for (speed, expected) in speeds.into_iter().zip(expected_bytes) {
+                    let mut channels = channels(["PWM"; 4]);
+                    channels[3] = Channel {
+                        mode: "Manual".to_string(),
+                        speed,
+                    };
+
+                    let writes = writes_for(product_id, &channels);
+
+                    assert_eq!(
+                        writes.last().unwrap(),
+                        &[224, 35, 0, expected],
+                        "product {product_id:#06x} at speed {speed}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn apply_stops_at_a_failed_write_and_reports_it() {
         let hub = FakeHub::new(Some(3));
 
-        let result = apply(&hub, 0xa102, false, &channels(["PWM"; 4]));
+        let result = apply(&hub, HubModel::SlInfinity, false, &channels(["PWM"; 4]));
 
         assert!(result.is_err());
         assert_eq!(hub.writes.borrow().len(), 3);
