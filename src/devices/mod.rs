@@ -146,10 +146,15 @@ impl fmt::Display for SyncError {
                 f,
                 "cannot open hub at {path:?}: {e}. Writing to the hub needs root"
             ),
+            // A hub id ends in the serial number the USB device reports about itself.
+            // escape_debug is what keeps a control character in it, such as a terminal
+            // escape sequence, from reaching the terminal or the journal.
             SyncError::Write(device_id, e) => {
+                let device_id = device_id.escape_debug();
                 write!(f, "writing to hub {device_id} failed: {e}")
             }
             SyncError::Read(device_id, e) => {
+                let device_id = device_id.escape_debug();
                 write!(f, "reading fan speeds from hub {device_id} failed: {e}")
             }
             SyncError::NoHub => write!(f, "no Lian Li UNI FAN hub found"),
@@ -212,13 +217,19 @@ pub fn status() -> Result<(), SyncError> {
     for_each_hub(|hid, model, hiddevice, serial_number| {
         let device_id = device_id(hiddevice.vendor_id(), hiddevice.product_id(), serial_number);
         let rpms = read_rpms(hid, model).map_err(|e| SyncError::Read(device_id.clone(), e))?;
-        let channels: Vec<String> = (1..)
-            .zip(rpms)
-            .map(|(channel, rpm)| format!("channel {channel} {rpm} RPM"))
-            .collect();
-        println!("{device_id}: {}", channels.join(", "));
+        println!("{}", status_line(&device_id, rpms));
         Ok(())
     })
+}
+
+fn status_line(device_id: &str, rpms: [u16; 4]) -> String {
+    let channels: Vec<String> = (1..)
+        .zip(rpms)
+        .map(|(channel, rpm)| format!("channel {channel} {rpm} RPM"))
+        .collect();
+    // escape_debug keeps a control character in the device-reported serial number from
+    // reaching the terminal.
+    format!("{}: {}", device_id.escape_debug(), channels.join(", "))
 }
 
 trait Hub {
@@ -391,6 +402,35 @@ mod tests {
         }
 
         fn pause(&self, _: u64) {}
+    }
+
+    const ID_WITH_ESCAPE: &str = "VID:3314/PID:41218/SN:\u{1b}[2J";
+
+    #[test]
+    fn errors_escape_control_characters_in_the_hub_id() {
+        let write = SyncError::Write(
+            ID_WITH_ESCAPE.to_string(),
+            HidError::HidApiError {
+                message: "fake write failure".to_string(),
+            },
+        );
+        let read = SyncError::Read(
+            ID_WITH_ESCAPE.to_string(),
+            ReadError::ShortReport { read: 1, needed: 9 },
+        );
+
+        for message in [write.to_string(), read.to_string()] {
+            assert!(!message.contains('\u{1b}'), "{message:?}");
+            assert!(message.contains(r"SN:\u{1b}[2J"), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn status_line_escapes_control_characters_in_the_hub_id() {
+        assert_eq!(
+            status_line(ID_WITH_ESCAPE, [1234, 0, 975, 0]),
+            r"VID:3314/PID:41218/SN:\u{1b}[2J: channel 1 1234 RPM, channel 2 0 RPM, channel 3 975 RPM, channel 4 0 RPM"
+        );
     }
 
     const RPMS: [u16; 4] = [1234, 1500, 0, 2000];
