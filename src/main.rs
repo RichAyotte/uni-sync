@@ -53,7 +53,13 @@ fn main() -> Result<(), std::io::Error> {
     let config_content = std::fs::read_to_string(&config_path)?;
     configs = serde_json::from_str::<devices::Configs>(&config_content)?;
 
-    let new_configs = devices::run(configs);
+    let new_configs = match devices::run(configs) {
+        Ok(new_configs) => new_configs,
+        Err(e) => {
+            eprintln!("uni-sync: {}", e);
+            std::process::exit(1);
+        }
+    };
     std::fs::write(&config_path, serde_json::to_string_pretty(&new_configs)?)?;
 
     Ok(())

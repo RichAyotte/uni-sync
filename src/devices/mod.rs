@@ -1,6 +1,7 @@
-use hidapi::{self, HidDevice};
+use hidapi::{self, HidDevice, HidError, HidResult};
 use serde_derive::{Deserialize, Serialize};
-use std::{thread, time};
+use std::ffi::CString;
+use std::{fmt, thread, time};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Configs {
@@ -54,32 +55,51 @@ fn config_for_device(
     config
 }
 
-pub fn run(mut existing_configs: Configs) -> Configs {
-    // Get All Devices
-    let api = match hidapi::HidApi::new() {
-        Ok(api) => api,
-        Err(_) => panic!("Could not find any controllers"),
-    };
+#[derive(Debug)]
+pub enum SyncError {
+    Init(HidError),
+    NoSerial(CString),
+    Open(CString, HidError),
+    Write(String, HidError),
+    NoHub,
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SyncError::Init(e) => write!(f, "cannot start HID access: {}", e),
+            SyncError::NoSerial(path) => {
+                write!(f, "hub at {:?} reports no serial number", path)
+            }
+            SyncError::Open(path, e) => write!(
+                f,
+                "cannot open hub at {:?}: {}. Writing to the hub needs root",
+                path, e
+            ),
+            SyncError::Write(device_id, e) => {
+                write!(f, "writing to hub {} failed: {}", device_id, e)
+            }
+            SyncError::NoHub => write!(f, "no Lian Li UNI FAN hub found"),
+        }
+    }
+}
+
+pub fn run(mut existing_configs: Configs) -> Result<Configs, SyncError> {
+    let api = hidapi::HidApi::new().map_err(SyncError::Init)?;
+    let mut hubs_found = 0;
 
     for hiddevice in api.device_list() {
         if VENDOR_IDS.contains(&hiddevice.vendor_id())
             && PRODUCT_IDS.contains(&hiddevice.product_id())
         {
-            let serial_number: &str = match hiddevice.serial_number() {
-                Some(sn) => sn,
-                None => {
-                    println!("Serial number not available for device {:?}", hiddevice);
-                    continue;
-                }
-            };
+            hubs_found += 1;
+            let serial_number: &str = hiddevice
+                .serial_number()
+                .ok_or_else(|| SyncError::NoSerial(hiddevice.path().to_owned()))?;
 
-            let hid: HidDevice = match api.open_path(hiddevice.path()) {
-                Ok(hid) => hid,
-                Err(_) => {
-                    println!("Please run uni-sync with elevated permissions.");
-                    std::process::exit(0);
-                }
-            };
+            let hid: HidDevice = api
+                .open_path(hiddevice.path())
+                .map_err(|e| SyncError::Open(hiddevice.path().to_owned(), e))?;
             let Config {
                 device_id,
                 sync_rgb,
@@ -93,86 +113,176 @@ pub fn run(mut existing_configs: Configs) -> Configs {
 
             println!("Found: {:?} at {:?}", device_id, hiddevice.path());
 
-            // Send Command to Sync to RGB Header
-            let sync_byte: u8 = if sync_rgb { 1 } else { 0 };
-            let _ = match &hiddevice.product_id() {
-                0xa100 | 0x7750 => hid.write(&[224, 16, 48, sync_byte, 0, 0, 0]), // SL
-                0xa101 => hid.write(&[224, 16, 65, sync_byte, 0, 0, 0]),          // AL
-                0xa102 => hid.write(&[224, 16, 97, sync_byte, 0, 0, 0]),          // SLI
-                0xa103 | 0xa105 => hid.write(&[224, 16, 97, sync_byte, 0, 0, 0]), // SLv2
-                0xa104 => hid.write(&[224, 16, 97, sync_byte, 0, 0, 0]),          // ALv2
-                _ => hid.write(&[224, 16, 48, sync_byte, 0, 0, 0]),               // SL
-            };
-
-            // Avoid Race Condition
-            thread::sleep(time::Duration::from_millis(200));
-
-            for x in 0..channels.len() {
-                // Disable Sync to fan header
-                let mut channel_byte = 0x10 << x;
-
-                if channels[x].mode == "PWM" {
-                    channel_byte = channel_byte | 0x1 << x;
-                }
-
-                let _ = match &hiddevice.product_id() {
-                    0xa100 | 0x7750 => hid.write(&[224, 16, 49, channel_byte]), // SL
-                    0xa101 => hid.write(&[224, 16, 66, channel_byte]),          // AL
-                    0xa102 => hid.write(&[224, 16, 98, channel_byte]),          // SLI
-                    0xa103 | 0xa105 => hid.write(&[224, 16, 98, channel_byte]), // SLv2
-                    0xa104 => hid.write(&[224, 16, 98, channel_byte]),          // ALv2
-                    _ => hid.write(&[224, 16, 49, channel_byte]),               // SL
-                };
-
-                // Avoid Race Condition
-                thread::sleep(time::Duration::from_millis(200));
-
-                // Set Channel Speed
-                if channels[x].mode == "Manual" {
-                    let mut speed = channels[x].speed as f64;
-                    if speed > 100.0 {
-                        speed = 100.0
-                    }
-
-                    let speed_800_1900: u8 =
-                        ((800.0 + (11.0 * speed)) as usize / 19).try_into().unwrap();
-                    let speed_250_2000: u8 =
-                        ((250.0 + (17.5 * speed)) as usize / 20).try_into().unwrap();
-                    let speed_200_2100: u8 =
-                        ((200.0 + (19.0 * speed)) as usize / 21).try_into().unwrap();
-
-                    let _ = match &hiddevice.product_id() {
-                        0xa100 | 0x7750 => {
-                            hid.write(&[224, (x + 32).try_into().unwrap(), 0, speed_800_1900])
-                        } // SL
-                        0xa101 => {
-                            hid.write(&[224, (x + 32).try_into().unwrap(), 0, speed_800_1900])
-                        } // AL
-                        0xa102 => {
-                            hid.write(&[224, (x + 32).try_into().unwrap(), 0, speed_200_2100])
-                        } // SLI
-                        0xa103 | 0xa105 => {
-                            hid.write(&[224, (x + 32).try_into().unwrap(), 0, speed_250_2000])
-                        } // SLv2
-                        0xa104 => {
-                            hid.write(&[224, (x + 32).try_into().unwrap(), 0, speed_250_2000])
-                        } // ALv2
-                        _ => hid.write(&[224, (x + 32).try_into().unwrap(), 0, speed_800_1900]), // SL
-                    };
-
-                    // Avoid Race Condition
-                    thread::sleep(time::Duration::from_millis(100));
-                }
-            }
+            apply(&hid, hiddevice.product_id(), sync_rgb, &channels)
+                .map_err(|e| SyncError::Write(device_id, e))?;
         }
     }
 
-    return existing_configs;
+    if hubs_found == 0 {
+        return Err(SyncError::NoHub);
+    }
+    Ok(existing_configs)
+}
+
+trait Hub {
+    fn write(&self, data: &[u8]) -> HidResult<usize>;
+
+    fn pause(&self, millis: u64) {
+        thread::sleep(time::Duration::from_millis(millis));
+    }
+}
+
+impl Hub for HidDevice {
+    fn write(&self, data: &[u8]) -> HidResult<usize> {
+        HidDevice::write(self, data)
+    }
+}
+
+fn apply(hub: &impl Hub, product_id: u16, sync_rgb: bool, channels: &[Channel]) -> HidResult<()> {
+    // Send Command to Sync to RGB Header
+    let sync_byte: u8 = if sync_rgb { 1 } else { 0 };
+    match product_id {
+        0xa100 | 0x7750 => hub.write(&[224, 16, 48, sync_byte, 0, 0, 0]), // SL
+        0xa101 => hub.write(&[224, 16, 65, sync_byte, 0, 0, 0]),          // AL
+        0xa102 => hub.write(&[224, 16, 97, sync_byte, 0, 0, 0]),          // SLI
+        0xa103 | 0xa105 => hub.write(&[224, 16, 97, sync_byte, 0, 0, 0]), // SLv2
+        0xa104 => hub.write(&[224, 16, 97, sync_byte, 0, 0, 0]),          // ALv2
+        _ => hub.write(&[224, 16, 48, sync_byte, 0, 0, 0]),               // SL
+    }?;
+
+    // Avoid Race Condition
+    hub.pause(200);
+
+    for (x, channel) in channels.iter().enumerate() {
+        // Disable Sync to fan header
+        let mut channel_byte = 0x10 << x;
+
+        if channel.mode == "PWM" {
+            channel_byte |= 0x1 << x;
+        }
+
+        match product_id {
+            0xa100 | 0x7750 => hub.write(&[224, 16, 49, channel_byte]), // SL
+            0xa101 => hub.write(&[224, 16, 66, channel_byte]),          // AL
+            0xa102 => hub.write(&[224, 16, 98, channel_byte]),          // SLI
+            0xa103 | 0xa105 => hub.write(&[224, 16, 98, channel_byte]), // SLv2
+            0xa104 => hub.write(&[224, 16, 98, channel_byte]),          // ALv2
+            _ => hub.write(&[224, 16, 49, channel_byte]),               // SL
+        }?;
+
+        // Avoid Race Condition
+        hub.pause(200);
+
+        // Set Channel Speed
+        if channel.mode == "Manual" {
+            let mut speed = channel.speed as f64;
+            if speed > 100.0 {
+                speed = 100.0
+            }
+
+            let speed_800_1900: u8 = ((800.0 + (11.0 * speed)) as usize / 19).try_into().unwrap();
+            let speed_250_2000: u8 = ((250.0 + (17.5 * speed)) as usize / 20).try_into().unwrap();
+            let speed_200_2100: u8 = ((200.0 + (19.0 * speed)) as usize / 21).try_into().unwrap();
+
+            match product_id {
+                0xa100 | 0x7750 => {
+                    hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_800_1900])
+                } // SL
+                0xa101 => hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_800_1900]), // AL
+                0xa102 => hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_200_2100]), // SLI
+                0xa103 | 0xa105 => {
+                    hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_250_2000])
+                } // SLv2
+                0xa104 => hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_250_2000]), // ALv2
+                _ => hub.write(&[224, (x + 32).try_into().unwrap(), 0, speed_800_1900]),      // SL
+            }?;
+
+            // Avoid Race Condition
+            hub.pause(100);
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    struct FakeHub {
+        writes: RefCell<Vec<Vec<u8>>>,
+        failing_write: Option<usize>,
+    }
+
+    impl FakeHub {
+        fn new(failing_write: Option<usize>) -> FakeHub {
+            FakeHub {
+                writes: RefCell::new(Vec::new()),
+                failing_write,
+            }
+        }
+    }
+
+    impl Hub for FakeHub {
+        fn write(&self, data: &[u8]) -> HidResult<usize> {
+            let mut writes = self.writes.borrow_mut();
+            writes.push(data.to_vec());
+            if Some(writes.len()) == self.failing_write {
+                return Err(HidError::HidApiError {
+                    message: "fake write failure".to_string(),
+                });
+            }
+            Ok(data.len())
+        }
+
+        fn pause(&self, _: u64) {}
+    }
+
+    fn channels(modes: [&str; 4]) -> Vec<Channel> {
+        modes
+            .iter()
+            .map(|mode| Channel {
+                mode: mode.to_string(),
+                speed: 50,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn apply_sends_sl_infinity_channel_commands() {
+        let hub = FakeHub::new(None);
+
+        apply(
+            &hub,
+            0xa102,
+            false,
+            &channels(["PWM", "PWM", "PWM", "Manual"]),
+        )
+        .unwrap();
+
+        assert_eq!(
+            *hub.writes.borrow(),
+            [
+                vec![224, 16, 97, 0, 0, 0, 0],
+                vec![224, 16, 98, 0x11],
+                vec![224, 16, 98, 0x22],
+                vec![224, 16, 98, 0x44],
+                vec![224, 16, 98, 0x80],
+                vec![224, 35, 0, 54],
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_stops_at_a_failed_write_and_reports_it() {
+        let hub = FakeHub::new(Some(3));
+
+        let result = apply(&hub, 0xa102, false, &channels(["PWM"; 4]));
+
+        assert!(result.is_err());
+        assert_eq!(hub.writes.borrow().len(), 3);
+    }
 
     const VID: u16 = 3314;
     const PID: u16 = 41218;
