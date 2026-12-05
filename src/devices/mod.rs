@@ -23,15 +23,38 @@ pub struct Channel {
 const VENDOR_IDS: [u16; 1] = [0x0cf2];
 const PRODUCT_IDS: [u16; 7] = [0x7750, 0xa100, 0xa101, 0xa102, 0xa103, 0xa104, 0xa105];
 
-pub fn run(mut existing_configs: Configs) -> Configs {
-    let mut default_channels: Vec<Channel> = Vec::new();
-    for _x in 0..4 {
-        default_channels.push(Channel {
-            mode: "Manual".to_string(),
-            speed: 50,
-        });
+fn config_for_device(
+    configs: &mut Configs,
+    vendor_id: u16,
+    product_id: u16,
+    serial_number: &str,
+) -> Config {
+    let device_id = format!("VID:{}/PID:{}/SN:{}", vendor_id, product_id, serial_number);
+    // Configs written by 0.3.1 and earlier end the id in "/PATH:<path>". That path can
+    // change between boots, so it is ignored, and such an entry still matches its device.
+    let matches = |config: &&Config| match config.device_id.split_once("/PATH:") {
+        Some((key, _)) => key == device_id,
+        None => config.device_id == device_id,
+    };
+    if let Some(config) = configs.configs.iter().find(matches) {
+        return config.clone();
     }
+    let config = Config {
+        device_id,
+        sync_rgb: false,
+        channels: vec![
+            Channel {
+                mode: "Manual".to_string(),
+                speed: 50
+            };
+            4
+        ],
+    };
+    configs.configs.push(config.clone());
+    config
+}
 
+pub fn run(mut existing_configs: Configs) -> Configs {
     // Get All Devices
     let api = match hidapi::HidApi::new() {
         Ok(api) => api,
@@ -50,17 +73,6 @@ pub fn run(mut existing_configs: Configs) -> Configs {
                 }
             };
 
-            let path: &str = match hiddevice.path() {
-                p => p.to_str().unwrap_or("unknown"),
-            };
-
-            let device_id: String = format!(
-                "VID:{}/PID:{}/SN:{}/PATH:{}",
-                hiddevice.vendor_id().to_string(),
-                hiddevice.product_id().to_string(),
-                serial_number.to_string(),
-                path.to_string()
-            );
             let hid: HidDevice = match api.open_path(hiddevice.path()) {
                 Ok(hid) => hid,
                 Err(_) => {
@@ -68,25 +80,18 @@ pub fn run(mut existing_configs: Configs) -> Configs {
                     std::process::exit(0);
                 }
             };
-            let mut channels: Vec<Channel> = default_channels.clone();
-            let mut sync_rgb: bool = false;
+            let Config {
+                device_id,
+                sync_rgb,
+                channels,
+            } = config_for_device(
+                &mut existing_configs,
+                hiddevice.vendor_id(),
+                hiddevice.product_id(),
+                serial_number,
+            );
 
-            println!("Found: {:?}", device_id);
-
-            if let Some(config) = existing_configs
-                .configs
-                .iter()
-                .find(|config| config.device_id == device_id)
-            {
-                channels = config.channels.clone();
-                sync_rgb = config.sync_rgb;
-            } else {
-                existing_configs.configs.push(Config {
-                    device_id: device_id,
-                    sync_rgb: false,
-                    channels: channels.clone(),
-                });
-            }
+            println!("Found: {:?} at {:?}", device_id, hiddevice.path());
 
             // Send Command to Sync to RGB Header
             let sync_byte: u8 = if sync_rgb { 1 } else { 0 };
@@ -163,4 +168,90 @@ pub fn run(mut existing_configs: Configs) -> Configs {
     }
 
     return existing_configs;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VID: u16 = 3314;
+    const PID: u16 = 41218;
+    const SN: &str = "6243168001";
+
+    fn pwm_config(device_id: &str) -> Config {
+        Config {
+            device_id: device_id.to_string(),
+            sync_rgb: false,
+            channels: vec![
+                Channel {
+                    mode: "PWM".to_string(),
+                    speed: 50
+                };
+                4
+            ],
+        }
+    }
+
+    fn modes(config: &Config) -> Vec<&str> {
+        config
+            .channels
+            .iter()
+            .map(|channel| channel.mode.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn matches_entry_keyed_on_vid_pid_sn() {
+        let mut configs = Configs {
+            configs: vec![pwm_config("VID:3314/PID:41218/SN:6243168001")],
+        };
+
+        let config = config_for_device(&mut configs, VID, PID, SN);
+
+        assert_eq!(modes(&config), ["PWM"; 4]);
+        assert_eq!(configs.configs.len(), 1);
+    }
+
+    #[test]
+    fn matches_legacy_entry_whose_path_is_stale() {
+        let mut configs = Configs {
+            configs: vec![pwm_config(
+                "VID:3314/PID:41218/SN:6243168001/PATH:/dev/hidraw5",
+            )],
+        };
+
+        let config = config_for_device(&mut configs, VID, PID, SN);
+
+        assert_eq!(modes(&config), ["PWM"; 4]);
+        assert_eq!(configs.configs.len(), 1);
+    }
+
+    #[test]
+    fn adds_manual_default_keyed_without_path_for_unknown_device() {
+        let mut configs = Configs {
+            configs: vec![pwm_config(
+                "VID:3314/PID:41218/SN:9999999999/PATH:/dev/hidraw2",
+            )],
+        };
+
+        let config = config_for_device(&mut configs, VID, PID, SN);
+
+        assert_eq!(config.device_id, "VID:3314/PID:41218/SN:6243168001");
+        assert_eq!(modes(&config), ["Manual"; 4]);
+        assert!(config.channels.iter().all(|channel| channel.speed == 50));
+        assert_eq!(configs.configs.len(), 2);
+        assert_eq!(configs.configs[1].device_id, config.device_id);
+    }
+
+    #[test]
+    fn does_not_match_serial_that_extends_the_devices_serial() {
+        let mut configs = Configs {
+            configs: vec![pwm_config("VID:3314/PID:41218/SN:62431680012")],
+        };
+
+        let config = config_for_device(&mut configs, VID, PID, SN);
+
+        assert_eq!(modes(&config), ["Manual"; 4]);
+        assert_eq!(configs.configs.len(), 2);
+    }
 }
