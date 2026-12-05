@@ -31,8 +31,8 @@ fn config_for_device(
     serial_number: &str,
 ) -> Config {
     let device_id = format!("VID:{}/PID:{}/SN:{}", vendor_id, product_id, serial_number);
-    // Configs written by 0.3.1 and earlier end the id in "/PATH:<path>". That path can
-    // change between boots, so it is ignored, and such an entry still matches its device.
+    // Configs written by upstream 0.3.0 and 0.3.1 end the id in "/PATH:<path>". That path
+    // can change between boots, so it is ignored, and such an entry still matches its device.
     let matches = |config: &&Config| match config.device_id.split_once("/PATH:") {
         Some((key, _)) => key == device_id,
         None => config.device_id == device_id,
