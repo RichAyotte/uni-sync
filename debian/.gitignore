@@ -1,0 +1,8 @@
+/.debhelper/
+/cargo-home/
+/debhelper-build-stamp
+/files
+/*.debhelper
+/*.debhelper.log
+/*.substvars
+/uni-sync/

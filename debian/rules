@@ -1,0 +1,47 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/buildopts.mk
+
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+export CARGO_TARGET_DIR = $(CURDIR)/target
+export CARGO_PROFILE_RELEASE_DEBUG = true
+
+CARGO_FLAGS = --release --frozen \
+	--config 'source.crates-io.replace-with="vendored-sources"' \
+	--config 'source.vendored-sources.directory="vendor"' \
+	$(addprefix -j,$(DEB_BUILD_OPTION_PARALLEL))
+
+%:
+	dh $@ --without=single-binary
+
+override_dh_auto_build:
+	cargo build $(CARGO_FLAGS)
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cargo test $(CARGO_FLAGS)
+endif
+
+override_dh_auto_install:
+
+# debian/postinst starts the service only when the hub is present. debhelper's
+# start would wait for the hub's device unit, up to 90 s when it is unplugged.
+override_dh_installsystemd:
+	dh_installsystemd --no-start
+
+override_dh_auto_clean:
+	rm -rf target debian/cargo-home
+
+# Run before building the source package, with network access.
+# A native source tarball leaves out files matching dpkg-source's default
+# ignore patterns, such as *.a and .gitignore, and Cargo refuses a vendored
+# crate whose checksum file lists a missing file. Emptying each crate's
+# per-file list keeps the package checksum that Cargo.lock is checked against.
+vendor-deps:
+	rm -rf vendor
+	cargo vendor --locked vendor
+	for f in vendor/*/.cargo-checksum.json; do \
+		jq -c '.files = {}' "$$f" > "$$f.new" && mv "$$f.new" "$$f" || exit 1; \
+	done
+
+.PHONY: vendor-deps

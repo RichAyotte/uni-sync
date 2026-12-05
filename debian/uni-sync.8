@@ -1,0 +1,67 @@
+.TH UNI-SYNC 8 2026-12-05 "uni-sync 0.3.1" "System Administration"
+.SH NAME
+uni-sync \- set the channel modes of Lian Li UNI FAN hubs
+.SH SYNOPSIS
+.B uni-sync
+.SH DESCRIPTION
+.B uni-sync
+finds every connected Lian Li UNI FAN hub, then sets each of its four fan
+channels either to follow the motherboard's PWM signal or to run at a fixed
+speed, as
+.I /etc/uni-sync/uni-sync.json
+says.
+It needs root to write to a hub.
+.PP
+A hub with no entry in the file gets one, with every channel set to
+.B Manual
+at speed 50, and that setting is written to the hub.
+After every successful run the file is rewritten with an entry for each hub
+found.
+.PP
+The Debian package runs
+.B uni-sync
+from
+.B uni-sync.service
+whenever a hub appears, at boot and when it is plugged in.
+.SH CONFIGURATION
+The file holds a
+.B configs
+list with one entry per hub:
+.TP
+.B device_id
+Identifies the hub, as
+.BI VID: vendor /PID: product /SN: serial
+with decimal IDs.
+An entry written by upstream uni-sync 0.3.0 or 0.3.1 ends in
+.BI /PATH: path\fR;
+that part is ignored when matching.
+.TP
+.B sync_rgb
+.B true
+to have the hub follow the motherboard's RGB header.
+.TP
+.B channels
+Four entries, one per channel, each with a
+.B mode
+of
+.B PWM
+(follow the motherboard) or
+.B Manual
+(fixed speed), and a
+.B speed
+from 0 to 100, used only in
+.B Manual
+mode.
+Values above 100 are treated as 100.
+.SH EXIT STATUS
+0 when every hub found was set.
+1 when HID access cannot start, when no hub is found, when a hub reports no
+serial number or cannot be opened, or when a write to a hub fails.
+The configuration file is not rewritten after a failed run.
+.SH FILES
+.TP
+.I /etc/uni-sync/uni-sync.json
+Per-hub channel settings.
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1)

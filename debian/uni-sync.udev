@@ -1,0 +1,3 @@
+# Gives each Lian Li UNI FAN hub the systemd device unit dev-uni_sync_hub.device,
+# which uni-sync.service is wanted by and bound to.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0cf2", ATTRS{idProduct}=="7750|a100|a101|a102|a103|a104|a105", SYMLINK+="uni_sync_hub", TAG+="systemd"

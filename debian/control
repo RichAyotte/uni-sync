@@ -1,0 +1,25 @@
+Source: uni-sync
+Section: utils
+Maintainer: Richard Ayotte <rich+debmail@ayottesoftware.com>
+Build-Depends:
+ debhelper-compat (= 14),
+ cargo | rustup,
+ rustc | rustup,
+ libhidapi-dev,
+ pkgconf,
+Standards-Version: 4.7.4
+Homepage: https://github.com/RichAyotte/uni-sync
+
+Package: uni-sync
+Architecture: linux-any
+Depends:
+ ${misc:Depends},
+ ${shlibs:Depends},
+Description: fan channel mode tool for Lian Li UNI FAN hubs
+ uni-sync talks to Lian Li UNI FAN hubs over USB HID and switches each of
+ the hub's fan channels between following the motherboard's PWM signal and
+ a fixed speed. It reads and rewrites /etc/uni-sync/uni-sync.json on every
+ run.
+ .
+ The package runs uni-sync through uni-sync.service whenever a hub appears,
+ at boot and when it is plugged in.

@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+# A hub plugged in before this package was installed has no device unit yet, so
+# nothing starts uni-sync.service for it. Replaying its add event applies the new
+# udev rule. The restart covers an upgrade, where the hub's device unit is already
+# active and the replayed event starts nothing.
+if [ "$1" = "configure" ] && [ -z "$DPKG_ROOT" ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload
+    udevadm control --reload
+    udevadm trigger --settle --action=add --subsystem-match=hidraw
+    if [ -e /dev/uni_sync_hub ] && ! deb-systemd-invoke restart uni-sync.service; then
+        echo "uni-sync: applying the fan settings failed; see journalctl -u uni-sync.service" >&2
+    fi
+fi
+
+exit 0

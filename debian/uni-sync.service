@@ -1,0 +1,13 @@
+[Unit]
+Description=Set Lian Li UNI FAN hub channel modes
+Documentation=man:uni-sync(8)
+BindsTo=dev-uni_sync_hub.device
+After=dev-uni_sync_hub.device
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/uni-sync
+
+[Install]
+WantedBy=dev-uni_sync_hub.device

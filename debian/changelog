@@ -1,0 +1,12 @@
+uni-sync (0.3.1+local1) unstable; urgency=medium
+
+  * Local package of the RichAyotte/uni-sync fork, with the Rust
+    dependencies vendored into the source package.
+  * Match a hub's config entry on VID, PID and serial number only, so a
+    changed device path no longer resets its channels to Manual at 50%.
+  * Exit non-zero when the settings were not applied to a hub.
+  * Link hidapi against Debian's libhidapi-hidraw0.
+  * Run uni-sync from uni-sync.service whenever a hub appears, at boot and
+    on replug, through a udev rule that gives the hub a device unit.
+
+ -- Richard Ayotte <rich+debmail@ayottesoftware.com>  Sat, 05 Dec 2026 12:02:12 -0500

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+# uni-sync writes /etc/uni-sync/uni-sync.json itself, so dpkg does not own it.
+if [ "$1" = "purge" ]; then
+    rm -f /etc/uni-sync/uni-sync.json
+    if [ -d /etc/uni-sync ]; then
+        rmdir --ignore-fail-on-non-empty /etc/uni-sync
+    fi
+fi
+
+#DEBHELPER#
+
+exit 0
